@@ -1,12 +1,14 @@
 """Clonify Scraper - Instagram Reel Scraper Actor.
 
 Scrapes Instagram reels data from public profiles and reel URLs.
+Uses Apify proxy to avoid rate limiting.
 """
 
 from __future__ import annotations
 
 import re
 import json
+import random
 import asyncio
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
@@ -18,29 +20,123 @@ from apify import Actor
 INSTAGRAM_GRAPHQL_URL = 'https://www.instagram.com/graphql/query/'
 INSTAGRAM_API_URL = 'https://www.instagram.com/api/v1'
 
-REELS_QUERY_HASH = 'b02aae7ae512e5b138c7e0e76c111950'
+USER_AGENTS = [
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15',
+]
 
-COMMON_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept': '*/*',
-    'Accept-Language': 'en-US,en;q=0.9',
-    'X-IG-App-ID': '936619743392459',
-    'X-Requested-With': 'XMLHttpRequest',
-    'Sec-Fetch-Site': 'same-origin',
-    'Sec-Fetch-Mode': 'cors',
-    'Sec-Fetch-Dest': 'empty',
-    'Referer': 'https://www.instagram.com/',
-}
+
+def get_headers(session_id: str | None = None) -> dict:
+    """Get request headers with a random user agent."""
+    ua = random.choice(USER_AGENTS)
+    return {
+        'User-Agent': ua,
+        'Accept': '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'X-IG-App-ID': '936619743392459',
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-ASBD-ID': '129477',
+        'X-IG-WWW-Claim': '0',
+        'X-CSRFToken': 'missing',
+        'Sec-Fetch-Site': 'same-origin',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Ch-Ua-Platform': '"Windows"',
+        'Sec-Ch-Ua-Mobile': '?0',
+        'Referer': 'https://www.instagram.com/',
+        'Origin': 'https://www.instagram.com',
+    }
+
+
+async def get_proxy_url() -> str | None:
+    """Get proxy URL from Apify proxy configuration."""
+    try:
+        proxy_config = await Actor.create_proxy_configuration(
+            groups=['RESIDENTIAL'],
+        )
+        if proxy_config:
+            return await proxy_config.new_url()
+    except Exception:
+        pass
+
+    # Fallback: try without specific group
+    try:
+        proxy_config = await Actor.create_proxy_configuration()
+        if proxy_config:
+            return await proxy_config.new_url()
+    except Exception:
+        pass
+
+    return None
+
+
+async def create_client(proxy_url: str | None = None) -> httpx.AsyncClient:
+    """Create an httpx client, optionally with proxy."""
+    kwargs = {
+        'timeout': httpx.Timeout(30.0),
+        'follow_redirects': True,
+        'limits': httpx.Limits(max_connections=5),
+        'http2': True,
+    }
+    if proxy_url:
+        kwargs['proxy'] = proxy_url
+
+    return httpx.AsyncClient(**kwargs)
+
+
+async def make_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    headers: dict,
+    max_retries: int = 3,
+    **kwargs,
+) -> httpx.Response | None:
+    """Make an HTTP request with retry logic and exponential backoff."""
+    for attempt in range(max_retries):
+        try:
+            if method == 'GET':
+                response = await client.get(url, headers=headers, **kwargs)
+            else:
+                response = await client.post(url, headers=headers, **kwargs)
+
+            if response.status_code == 200:
+                return response
+
+            if response.status_code == 429:
+                wait_time = (2 ** attempt) + random.uniform(1, 3)
+                Actor.log.warning(f'Rate limited (429). Retrying in {wait_time:.1f}s (attempt {attempt + 1}/{max_retries})')
+                await asyncio.sleep(wait_time)
+                # Rotate headers for next attempt
+                headers = get_headers()
+                continue
+
+            if response.status_code in (401, 403):
+                Actor.log.warning(f'Auth error ({response.status_code}) for {url}. Retrying with new session...')
+                await asyncio.sleep(random.uniform(2, 5))
+                headers = get_headers()
+                continue
+
+            Actor.log.warning(f'HTTP {response.status_code} for {url}')
+            return response
+
+        except httpx.TimeoutException:
+            Actor.log.warning(f'Timeout for {url} (attempt {attempt + 1}/{max_retries})')
+            await asyncio.sleep(2)
+        except Exception as e:
+            Actor.log.warning(f'Request error for {url}: {e} (attempt {attempt + 1}/{max_retries})')
+            await asyncio.sleep(2)
+
+    return None
 
 
 def parse_input_item(item: str) -> dict:
-    """Parse a single input item into a type and value.
-
-    Returns dict with 'type' ('username', 'user_id', 'reel_url') and 'value'.
-    """
+    """Parse a single input item into a type and value."""
     item = item.strip()
 
-    # Direct reel URL: /reel/, /reels/, /p/ patterns
     reel_patterns = [
         r'instagram\.com/reel/([A-Za-z0-9_-]+)',
         r'instagram\.com/reels/([A-Za-z0-9_-]+)',
@@ -51,18 +147,15 @@ def parse_input_item(item: str) -> dict:
         if match:
             return {'type': 'reel_url', 'value': match.group(1)}
 
-    # Profile URL
     profile_match = re.search(r'instagram\.com/([A-Za-z0-9_.]+)/?', item)
     if profile_match:
         username = profile_match.group(1)
         if username not in ('p', 'reel', 'reels', 'explore', 'accounts', 'stories'):
             return {'type': 'username', 'value': username}
 
-    # Pure numeric = user ID
     if item.isdigit():
         return {'type': 'user_id', 'value': item}
 
-    # Otherwise treat as username
     return {'type': 'username', 'value': item.lstrip('@')}
 
 
@@ -71,26 +164,21 @@ def parse_date_filter(date_str: str | None) -> datetime | None:
     if not date_str:
         return None
 
-    # Relative date: "3 days", "2 weeks", etc.
     relative_match = re.match(r'^(\d+)\s*(minute|hour|day|week|month|year)s?$', date_str)
     if relative_match:
         amount = int(relative_match.group(1))
         unit = relative_match.group(2)
         now = datetime.now(timezone.utc)
-        if unit == 'minute':
-            return now - timedelta(minutes=amount)
-        elif unit == 'hour':
-            return now - timedelta(hours=amount)
-        elif unit == 'day':
-            return now - timedelta(days=amount)
-        elif unit == 'week':
-            return now - timedelta(weeks=amount)
-        elif unit == 'month':
-            return now - timedelta(days=amount * 30)
-        elif unit == 'year':
-            return now - timedelta(days=amount * 365)
+        deltas = {
+            'minute': timedelta(minutes=amount),
+            'hour': timedelta(hours=amount),
+            'day': timedelta(days=amount),
+            'week': timedelta(weeks=amount),
+            'month': timedelta(days=amount * 30),
+            'year': timedelta(days=amount * 365),
+        }
+        return now - deltas.get(unit, timedelta())
 
-    # Absolute date: YYYY-MM-DD or ISO format
     for fmt in ('%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M', '%Y-%m-%d'):
         try:
             dt = datetime.strptime(date_str, fmt)
@@ -102,14 +190,12 @@ def parse_date_filter(date_str: str | None) -> datetime | None:
 
 
 def extract_hashtags(caption: str) -> list[str]:
-    """Extract hashtags from caption text."""
     if not caption:
         return []
     return re.findall(r'#(\w+)', caption)
 
 
 def extract_mentions(caption: str) -> list[str]:
-    """Extract @mentions from caption text."""
     if not caption:
         return []
     return re.findall(r'@(\w+)', caption)
@@ -124,7 +210,6 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
     elif isinstance(caption_obj, str):
         caption_text = caption_obj
 
-    # Handle edge_media_to_caption format (GraphQL)
     if not caption_text:
         edges = (media.get('edge_media_to_caption', {}) or {}).get('edges', [])
         if edges:
@@ -133,7 +218,6 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
     owner = media.get('owner', {}) or {}
     user = media.get('user', {}) or {}
 
-    # Get counts - handle both API formats
     likes_count = (
         media.get('like_count')
         or media.get('edge_media_preview_like', {}).get('count', 0)
@@ -145,14 +229,7 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
         or 0
     )
     shares_count = media.get('reshare_count', 0) or media.get('share_count', 0) or 0
-    view_count = (
-        media.get('view_count')
-        or media.get('video_view_count')
-        or media.get('play_count')
-        or 0
-    )
 
-    # Timestamp
     taken_at = media.get('taken_at') or media.get('taken_at_timestamp')
     timestamp = None
     if taken_at:
@@ -161,7 +238,6 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
         except (ValueError, TypeError, OSError):
             timestamp = None
 
-    # Images
     images = []
     image_versions = media.get('image_versions2', {})
     if image_versions:
@@ -170,7 +246,6 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
             url = candidate.get('url', '')
             if url:
                 images.append(url)
-    # GraphQL format
     if not images:
         display_url = media.get('display_url')
         if display_url:
@@ -179,26 +254,21 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
         if thumbnail:
             images.append(thumbnail)
 
-    # Video URL
     video_url = media.get('video_url', '') or ''
     video_versions = media.get('video_versions', [])
     if video_versions and not video_url:
         video_url = video_versions[0].get('url', '')
 
-    # Duration
     video_duration = media.get('video_duration') or media.get('video_duration_in_ms')
     if video_duration and isinstance(video_duration, (int, float)) and video_duration > 1000:
-        video_duration = video_duration / 1000  # Convert ms to seconds
+        video_duration = video_duration / 1000
 
-    # Short code
     shortcode = media.get('code') or media.get('shortcode', '')
 
-    # Dimensions
     dimensions = media.get('dimensions', {}) or {}
     original_height = media.get('original_height') or dimensions.get('height')
     original_width = media.get('original_width') or dimensions.get('width')
 
-    # Latest comments
     latest_comments = []
     comments_data = media.get('preview_comments', []) or []
     if not comments_data:
@@ -221,7 +291,6 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
             'likesCount': comment.get('comment_like_count', 0),
         })
 
-    # Music info
     music_info = {}
     music_metadata = media.get('music_metadata', {})
     if music_metadata:
@@ -233,7 +302,6 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
             'isOriginalAudio': music_asset.get('is_original', False),
         }
 
-    # Tagged users
     tagged_users = []
     usertags = media.get('usertags', {}) or {}
     tag_list = usertags.get('in', []) or []
@@ -242,7 +310,6 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
         tagged_users.append(tag_user.get('username', ''))
     tagged_users = [u for u in tagged_users if u]
 
-    # Product type
     product_type = media.get('product_type', media.get('media_type', ''))
     if product_type == 2:
         product_type = 'clips'
@@ -251,7 +318,7 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
     owner_full_name = owner.get('full_name', '') or user.get('full_name', '')
     owner_id = str(owner.get('pk', '') or owner.get('id', '') or user.get('pk', '') or user.get('pk_id', '') or '')
 
-    result = {
+    return {
         'id': str(media.get('pk', '') or media.get('id', '')),
         'type': 'Video',
         'shortCode': shortcode,
@@ -280,24 +347,96 @@ def parse_reel_data(media: dict, input_url: str) -> dict:
         'isPinned': media.get('timeline_pinned_user_ids', None) is not None or media.get('is_pinned', False),
     }
 
-    return result
 
-
-async def get_user_id(client: httpx.AsyncClient, username: str) -> str | None:
-    """Get user ID from username via Instagram's web API."""
+async def initialize_session(client: httpx.AsyncClient) -> dict:
+    """Visit Instagram homepage to get cookies and CSRF token, mimicking a real browser."""
+    headers = get_headers()
     try:
-        url = f'https://www.instagram.com/api/v1/users/web_profile_info/?username={username}'
-        response = await client.get(url, headers=COMMON_HEADERS)
-        if response.status_code != 200:
-            Actor.log.warning(f'Failed to get user info for {username}: HTTP {response.status_code}')
-            return None
+        response = await make_request(
+            client, 'GET', 'https://www.instagram.com/',
+            headers={
+                'User-Agent': headers['User-Agent'],
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Sec-Fetch-Site': 'none',
+                'Sec-Fetch-Mode': 'navigate',
+                'Sec-Fetch-Dest': 'document',
+            },
+            max_retries=2,
+        )
+        if response:
+            # Extract CSRF token from cookies
+            csrf_token = None
+            for cookie_name, cookie_value in response.cookies.items():
+                if cookie_name == 'csrftoken':
+                    csrf_token = cookie_value
+                    break
 
+            if csrf_token:
+                headers['X-CSRFToken'] = csrf_token
+                Actor.log.info('Session initialized with CSRF token')
+            else:
+                Actor.log.info('Session initialized (no CSRF token found in cookies)')
+        else:
+            Actor.log.warning('Could not initialize session with Instagram')
+    except Exception as e:
+        Actor.log.warning(f'Session initialization error: {e}')
+
+    return headers
+
+
+async def get_user_id(client: httpx.AsyncClient, username: str, headers: dict) -> str | None:
+    """Get user ID from username via Instagram's web API."""
+    url = f'https://www.instagram.com/api/v1/users/web_profile_info/?username={username}'
+    response = await make_request(client, 'GET', url, headers=headers)
+
+    if not response or response.status_code != 200:
+        Actor.log.warning(f'Failed to get user info for {username}: HTTP {response.status_code if response else "no response"}')
+        # Fallback: try scraping the profile page
+        return await get_user_id_from_page(client, username, headers)
+
+    try:
         data = response.json()
         user_data = data.get('data', {}).get('user', {})
-        return str(user_data.get('id', ''))
+        user_id = str(user_data.get('id', ''))
+        if user_id:
+            return user_id
     except Exception as e:
-        Actor.log.warning(f'Error getting user ID for {username}: {e}')
+        Actor.log.warning(f'Error parsing user info for {username}: {e}')
+
+    return await get_user_id_from_page(client, username, headers)
+
+
+async def get_user_id_from_page(client: httpx.AsyncClient, username: str, headers: dict) -> str | None:
+    """Fallback: get user ID by scraping the profile page HTML."""
+    page_headers = {
+        'User-Agent': headers['User-Agent'],
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Site': 'none',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'document',
+    }
+
+    response = await make_request(client, 'GET', f'https://www.instagram.com/{username}/', headers=page_headers)
+    if not response or response.status_code != 200:
         return None
+
+    text = response.text
+    # Look for user ID in the page source
+    patterns = [
+        r'"user_id"\s*:\s*"(\d+)"',
+        r'"profilePage_(\d+)"',
+        r'"id"\s*:\s*"(\d+)".*?"username"\s*:\s*"' + re.escape(username) + r'"',
+        r'"owner"\s*:\s*\{\s*"id"\s*:\s*"(\d+)"',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            Actor.log.info(f'Found user ID from page HTML for {username}: {match.group(1)}')
+            return match.group(1)
+
+    return None
 
 
 async def scrape_user_reels(
@@ -309,6 +448,7 @@ async def scrape_user_reels(
     date_filter: datetime | None,
     skip_pinned: bool,
     include_shares: bool,
+    headers: dict,
 ) -> list[dict]:
     """Scrape reels from a user profile."""
     reels = []
@@ -332,17 +472,15 @@ async def scrape_user_reels(
                 'variables': json.dumps(variables),
             }
 
-            response = await client.get(
-                INSTAGRAM_GRAPHQL_URL,
-                params=params,
-                headers=COMMON_HEADERS,
+            response = await make_request(
+                client, 'GET', INSTAGRAM_GRAPHQL_URL,
+                headers=headers, params=params,
             )
 
-            if response.status_code != 200:
-                Actor.log.warning(f'Failed to fetch reels for {username}: HTTP {response.status_code}')
-                # Try alternate endpoint
+            if not response or response.status_code != 200:
+                Actor.log.warning(f'GraphQL endpoint failed for {username}, trying alternate...')
                 reels_alt = await scrape_user_reels_alt(
-                    client, user_id, username, input_url, results_limit, date_filter, skip_pinned
+                    client, user_id, username, input_url, results_limit - len(reels), date_filter, skip_pinned, headers
                 )
                 reels.extend(reels_alt)
                 break
@@ -355,7 +493,19 @@ async def scrape_user_reels(
             page_info = xdt_data.get('page_info', {})
 
             if not edges:
-                Actor.log.info(f'No more reels found for {username}')
+                # Try alternate response shapes
+                items = data.get('items', [])
+                if items:
+                    for item in items:
+                        if len(reels) >= results_limit:
+                            break
+                        media = item.get('media', item)
+                        reel_data = parse_reel_data(media, input_url)
+                        if not include_shares:
+                            reel_data['sharesCount'] = None
+                        reels.append(reel_data)
+                else:
+                    Actor.log.info(f'No more reels found for {username}')
                 break
 
             for edge in edges:
@@ -364,16 +514,13 @@ async def scrape_user_reels(
 
                 node = edge.get('node', {})
                 media = node.get('media', node)
-
                 reel_data = parse_reel_data(media, input_url)
 
-                # Apply date filter
                 if date_filter and reel_data.get('timestamp'):
                     reel_timestamp = datetime.fromisoformat(reel_data['timestamp'])
                     if reel_timestamp < date_filter:
                         continue
 
-                # Skip pinned if requested
                 if skip_pinned and reel_data.get('isPinned', False):
                     continue
 
@@ -388,8 +535,7 @@ async def scrape_user_reels(
             if not has_next or not end_cursor:
                 break
 
-            # Brief delay between pagination requests
-            await asyncio.sleep(1)
+            await asyncio.sleep(random.uniform(1.5, 3.0))
 
         except Exception as e:
             Actor.log.error(f'Error scraping reels for {username}: {e}')
@@ -406,6 +552,7 @@ async def scrape_user_reels_alt(
     results_limit: int,
     date_filter: datetime | None,
     skip_pinned: bool,
+    headers: dict,
 ) -> list[dict]:
     """Alternate method to scrape reels using the clips/user endpoint."""
     reels = []
@@ -421,10 +568,10 @@ async def scrape_user_reels_alt(
             if max_id:
                 payload['max_id'] = max_id
 
-            response = await client.post(url, data=payload, headers=COMMON_HEADERS)
+            response = await make_request(client, 'POST', url, headers=headers, data=payload)
 
-            if response.status_code != 200:
-                Actor.log.warning(f'Alt endpoint failed for {username}: HTTP {response.status_code}')
+            if not response or response.status_code != 200:
+                Actor.log.warning(f'Alt endpoint failed for {username}')
                 break
 
             data = response.json()
@@ -456,7 +603,7 @@ async def scrape_user_reels_alt(
             if not has_more or not max_id:
                 break
 
-            await asyncio.sleep(1)
+            await asyncio.sleep(random.uniform(1.5, 3.0))
 
         except Exception as e:
             Actor.log.error(f'Error in alt reels scraping for {username}: {e}')
@@ -470,14 +617,15 @@ async def scrape_single_reel(
     shortcode: str,
     input_url: str,
     include_shares: bool,
+    headers: dict,
 ) -> dict | None:
     """Scrape a single reel by its shortcode."""
-    try:
-        # Try the media info endpoint first
-        url = f'{INSTAGRAM_API_URL}/media/{shortcode}/info/'
-        response = await client.get(url, headers=COMMON_HEADERS)
+    # Try the media info endpoint
+    url = f'{INSTAGRAM_API_URL}/media/{shortcode}/info/'
+    response = await make_request(client, 'GET', url, headers=headers)
 
-        if response.status_code == 200:
+    if response and response.status_code == 200:
+        try:
             data = response.json()
             items = data.get('items', [])
             if items:
@@ -485,22 +633,25 @@ async def scrape_single_reel(
                 if not include_shares:
                     reel_data['sharesCount'] = None
                 return reel_data
+        except Exception:
+            pass
 
-        # Fallback: GraphQL query
-        variables = json.dumps({
-            'shortcode': shortcode,
-            'child_comment_count': 10,
-            'fetch_comment_count': 10,
-            'parent_comment_count': 10,
-            'has_threaded_comments': True,
-        })
-        params = {
-            'query_hash': '9f8827793ef34641b2fb195d4d41151c',
-            'variables': variables,
-        }
-        response = await client.get(INSTAGRAM_GRAPHQL_URL, params=params, headers=COMMON_HEADERS)
+    # Fallback: GraphQL query
+    variables = json.dumps({
+        'shortcode': shortcode,
+        'child_comment_count': 10,
+        'fetch_comment_count': 10,
+        'parent_comment_count': 10,
+        'has_threaded_comments': True,
+    })
+    params = {
+        'query_hash': '9f8827793ef34641b2fb195d4d41151c',
+        'variables': variables,
+    }
+    response = await make_request(client, 'GET', INSTAGRAM_GRAPHQL_URL, headers=headers, params=params)
 
-        if response.status_code == 200:
+    if response and response.status_code == 200:
+        try:
             data = response.json()
             media = data.get('data', {}).get('shortcode_media', {})
             if media:
@@ -508,13 +659,11 @@ async def scrape_single_reel(
                 if not include_shares:
                     reel_data['sharesCount'] = None
                 return reel_data
+        except Exception:
+            pass
 
-        Actor.log.warning(f'Could not fetch reel {shortcode}: HTTP {response.status_code}')
-        return None
-
-    except Exception as e:
-        Actor.log.error(f'Error scraping reel {shortcode}: {e}')
-        return None
+    Actor.log.warning(f'Could not fetch reel {shortcode}')
+    return None
 
 
 async def download_video(client: httpx.AsyncClient, video_url: str, shortcode: str, username: str) -> str | None:
@@ -523,7 +672,12 @@ async def download_video(client: httpx.AsyncClient, video_url: str, shortcode: s
         return None
 
     try:
-        response = await client.get(video_url, headers={'User-Agent': COMMON_HEADERS['User-Agent']}, follow_redirects=True)
+        response = await client.get(
+            video_url,
+            headers={'User-Agent': random.choice(USER_AGENTS)},
+            follow_redirects=True,
+            timeout=60.0,
+        )
         if response.status_code != 200:
             Actor.log.warning(f'Failed to download video for {shortcode}: HTTP {response.status_code}')
             return None
@@ -555,19 +709,25 @@ async def main() -> None:
         include_downloaded_video = actor_input.get('includeDownloadedVideo', False)
 
         if not usernames:
-            Actor.log.error('No usernames or URLs provided in input.')
             await Actor.fail(status_message='No usernames or URLs provided. Please add at least one Instagram username, profile URL, or reel URL.')
             return
 
         date_filter = parse_date_filter(only_posts_newer_than)
 
+        # Set up proxy
+        proxy_url = await get_proxy_url()
+        if proxy_url:
+            Actor.log.info('Using Apify proxy for requests')
+        else:
+            Actor.log.warning('No proxy available. Requests may be rate-limited by Instagram.')
+
         Actor.log.info(f'Starting scrape for {len(usernames)} input(s), limit={results_limit}')
 
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0),
-            follow_redirects=True,
-            limits=httpx.Limits(max_connections=5),
-        ) as client:
+        client = await create_client(proxy_url)
+        try:
+            # Initialize session (get cookies/CSRF)
+            headers = await initialize_session(client)
+
             total_reels = 0
 
             for raw_input in usernames:
@@ -575,9 +735,8 @@ async def main() -> None:
                 Actor.log.info(f'Processing: {parsed["type"]} = {parsed["value"]} (from: {raw_input})')
 
                 if parsed['type'] == 'reel_url':
-                    # Scrape single reel
                     reel = await scrape_single_reel(
-                        client, parsed['value'], raw_input, include_shares
+                        client, parsed['value'], raw_input, include_shares, headers
                     )
                     if reel:
                         if include_downloaded_video and reel.get('videoUrl'):
@@ -596,9 +755,8 @@ async def main() -> None:
                         Actor.log.info(f'Scraped reel: {parsed["value"]}')
 
                 else:
-                    # Resolve username to user ID if needed
                     if parsed['type'] == 'username':
-                        user_id = await get_user_id(client, parsed['value'])
+                        user_id = await get_user_id(client, parsed['value'], headers)
                         if not user_id:
                             Actor.log.warning(f'Could not resolve username: {parsed["value"]}')
                             continue
@@ -611,7 +769,7 @@ async def main() -> None:
 
                     reels = await scrape_user_reels(
                         client, user_id, username, raw_input,
-                        results_limit, date_filter, skip_pinned, include_shares
+                        results_limit, date_filter, skip_pinned, include_shares, headers
                     )
 
                     for reel in reels:
@@ -631,7 +789,9 @@ async def main() -> None:
 
                     Actor.log.info(f'Scraped {len(reels)} reels for {username}')
 
-                # Brief delay between different inputs
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(random.uniform(1, 2))
 
-        Actor.log.info(f'Done! Total reels scraped: {total_reels}')
+            Actor.log.info(f'Done! Total reels scraped: {total_reels}')
+
+        finally:
+            await client.aclose()
