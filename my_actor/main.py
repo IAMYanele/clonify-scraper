@@ -450,25 +450,103 @@ async def scrape_user_reels(
     include_shares: bool,
     headers: dict,
 ) -> list[dict]:
-    """Scrape reels from a user profile."""
+    """Scrape reels from a user profile using the REST clips endpoint (primary)."""
+    reels = []
+    max_id = None
+
+    Actor.log.info(f'Using REST API /clips/user/ for {username}')
+
+    while len(reels) < results_limit:
+        try:
+            url = f'{INSTAGRAM_API_URL}/clips/user/'
+            payload = {
+                'target_user_id': user_id,
+                'page_size': min(12, results_limit - len(reels)),
+            }
+            if max_id:
+                payload['max_id'] = max_id
+
+            response = await make_request(client, 'POST', url, headers=headers, data=payload)
+
+            if not response or response.status_code != 200:
+                status = response.status_code if response else 'no response'
+                Actor.log.warning(f'REST clips endpoint returned {status} for {username}, trying GraphQL fallback...')
+                reels_gql = await scrape_user_reels_graphql(
+                    client, user_id, username, input_url, results_limit - len(reels), date_filter, skip_pinned, include_shares, headers
+                )
+                reels.extend(reels_gql)
+                break
+
+            data = response.json()
+            items = data.get('items', [])
+            if not items:
+                Actor.log.info(f'No more reels from REST API for {username}')
+                break
+
+            for item in items:
+                if len(reels) >= results_limit:
+                    break
+
+                media = item.get('media', item)
+                reel_data = parse_reel_data(media, input_url)
+
+                if date_filter and reel_data.get('timestamp'):
+                    reel_timestamp = datetime.fromisoformat(reel_data['timestamp'])
+                    if reel_timestamp < date_filter:
+                        continue
+
+                if skip_pinned and reel_data.get('isPinned', False):
+                    continue
+
+                if not include_shares:
+                    reel_data['sharesCount'] = None
+
+                reels.append(reel_data)
+
+            paging_info = data.get('paging_info', {})
+            max_id = paging_info.get('max_id')
+            has_more = paging_info.get('more_available', False)
+
+            if not has_more or not max_id:
+                break
+
+            await asyncio.sleep(random.uniform(1.5, 3.0))
+
+        except Exception as e:
+            Actor.log.error(f'Error scraping reels for {username}: {e}')
+            break
+
+    return reels
+
+
+async def scrape_user_reels_graphql(
+    client: httpx.AsyncClient,
+    user_id: str,
+    username: str,
+    input_url: str,
+    results_limit: int,
+    date_filter: datetime | None,
+    skip_pinned: bool,
+    include_shares: bool,
+    headers: dict,
+) -> list[dict]:
+    """Fallback: scrape reels using the user media timeline GraphQL endpoint."""
     reels = []
     end_cursor = None
     has_next = True
 
+    # Use the user media query which is more stable than the clips-specific one
     while has_next and len(reels) < results_limit:
         try:
             variables = {
-                'data': {
-                    'include_feed_video': True,
-                    'page_size': min(12, results_limit - len(reels)),
-                    'target_user_id': user_id,
-                },
+                'id': user_id,
+                'first': min(12, results_limit - len(reels)),
             }
             if end_cursor:
-                variables['data']['max_id'] = end_cursor
+                variables['after'] = end_cursor
 
             params = {
-                'doc_id': '8545021342264585',
+                'query_hash': '69cba40317214236af40e7efa697781d',
                 'variables': json.dumps(variables),
             }
 
@@ -478,34 +556,22 @@ async def scrape_user_reels(
             )
 
             if not response or response.status_code != 200:
-                Actor.log.warning(f'GraphQL endpoint failed for {username}, trying alternate...')
-                reels_alt = await scrape_user_reels_alt(
-                    client, user_id, username, input_url, results_limit - len(reels), date_filter, skip_pinned, headers
-                )
-                reels.extend(reels_alt)
+                Actor.log.warning(f'GraphQL media timeline also failed for {username}')
+                # Last resort: try fetching individual user page for reels
+                reels_page = await scrape_user_reels_from_page(client, username, input_url, results_limit - len(reels), headers)
+                reels.extend(reels_page)
                 break
 
             data = response.json()
 
-            # Navigate response structure
-            xdt_data = data.get('data', {}).get('xdt_api__v1__clips__user__connection_v2', {})
-            edges = xdt_data.get('edges', [])
-            page_info = xdt_data.get('page_info', {})
+            # Navigate the GraphQL response
+            user_data = data.get('data', {}).get('user', {})
+            media_data = user_data.get('edge_owner_to_timeline_media', {})
+            edges = media_data.get('edges', [])
+            page_info = media_data.get('page_info', {})
 
             if not edges:
-                # Try alternate response shapes
-                items = data.get('items', [])
-                if items:
-                    for item in items:
-                        if len(reels) >= results_limit:
-                            break
-                        media = item.get('media', item)
-                        reel_data = parse_reel_data(media, input_url)
-                        if not include_shares:
-                            reel_data['sharesCount'] = None
-                        reels.append(reel_data)
-                else:
-                    Actor.log.info(f'No more reels found for {username}')
+                Actor.log.info(f'No more media found via GraphQL for {username}')
                 break
 
             for edge in edges:
@@ -513,8 +579,11 @@ async def scrape_user_reels(
                     break
 
                 node = edge.get('node', {})
-                media = node.get('media', node)
-                reel_data = parse_reel_data(media, input_url)
+                # Only process video/reel content
+                if not node.get('is_video', False):
+                    continue
+
+                reel_data = parse_reel_data(node, input_url)
 
                 if date_filter and reel_data.get('timestamp'):
                     reel_timestamp = datetime.fromisoformat(reel_data['timestamp'])
@@ -538,76 +607,56 @@ async def scrape_user_reels(
             await asyncio.sleep(random.uniform(1.5, 3.0))
 
         except Exception as e:
-            Actor.log.error(f'Error scraping reels for {username}: {e}')
+            Actor.log.error(f'Error in GraphQL reels scraping for {username}: {e}')
             break
 
     return reels
 
 
-async def scrape_user_reels_alt(
+async def scrape_user_reels_from_page(
     client: httpx.AsyncClient,
-    user_id: str,
     username: str,
     input_url: str,
     results_limit: int,
-    date_filter: datetime | None,
-    skip_pinned: bool,
     headers: dict,
 ) -> list[dict]:
-    """Alternate method to scrape reels using the clips/user endpoint."""
+    """Last resort: extract reel shortcodes from the profile page and fetch individually."""
     reels = []
-    max_id = None
+    page_headers = {
+        'User-Agent': headers['User-Agent'],
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Site': 'none',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Dest': 'document',
+    }
 
-    while len(reels) < results_limit:
-        try:
-            url = f'{INSTAGRAM_API_URL}/clips/user/'
-            payload = {
-                'target_user_id': user_id,
-                'page_size': min(12, results_limit - len(reels)),
-            }
-            if max_id:
-                payload['max_id'] = max_id
+    # Fetch reels tab page
+    response = await make_request(client, 'GET', f'https://www.instagram.com/{username}/reels/', headers=page_headers)
+    if not response or response.status_code != 200:
+        Actor.log.warning(f'Could not fetch reels page for {username}')
+        return reels
 
-            response = await make_request(client, 'POST', url, headers=headers, data=payload)
+    text = response.text
 
-            if not response or response.status_code != 200:
-                Actor.log.warning(f'Alt endpoint failed for {username}')
-                break
+    # Extract shortcodes from the page
+    shortcodes = re.findall(r'"shortcode"\s*:\s*"([A-Za-z0-9_-]+)"', text)
+    # Deduplicate while preserving order
+    seen = set()
+    unique_shortcodes = []
+    for sc in shortcodes:
+        if sc not in seen:
+            seen.add(sc)
+            unique_shortcodes.append(sc)
 
-            data = response.json()
-            items = data.get('items', [])
-            if not items:
-                break
+    Actor.log.info(f'Found {len(unique_shortcodes)} shortcodes from page HTML for {username}')
 
-            for item in items:
-                if len(reels) >= results_limit:
-                    break
-
-                media = item.get('media', item)
-                reel_data = parse_reel_data(media, input_url)
-
-                if date_filter and reel_data.get('timestamp'):
-                    reel_timestamp = datetime.fromisoformat(reel_data['timestamp'])
-                    if reel_timestamp < date_filter:
-                        continue
-
-                if skip_pinned and reel_data.get('isPinned', False):
-                    continue
-
-                reels.append(reel_data)
-
-            paging_info = data.get('paging_info', {})
-            max_id = paging_info.get('max_id')
-            has_more = paging_info.get('more_available', False)
-
-            if not has_more or not max_id:
-                break
-
-            await asyncio.sleep(random.uniform(1.5, 3.0))
-
-        except Exception as e:
-            Actor.log.error(f'Error in alt reels scraping for {username}: {e}')
-            break
+    for shortcode in unique_shortcodes[:results_limit]:
+        reel = await scrape_single_reel(client, shortcode, input_url, True, headers)
+        if reel:
+            reels.append(reel)
+            Actor.log.info(f'Fetched reel {shortcode} from page fallback')
+        await asyncio.sleep(random.uniform(1.0, 2.0))
 
     return reels
 
