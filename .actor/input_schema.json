@@ -1,0 +1,62 @@
+{
+    "title": "Clonify Scraper Input",
+    "description": "Enter Instagram usernames, profile URLs, profile IDs, or direct reel URLs to scrape reels data.",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "username": {
+            "title": "Instagram username, profile URL, ID, or reel URL",
+            "type": "array",
+            "description": "Add Instagram usernames, profile URLs, IDs, or direct reel URLs. Each item will be processed individually.",
+            "editor": "stringList",
+            "prefill": ["https://www.instagram.com/nasa/"],
+            "items": {
+                "type": "string"
+            }
+        },
+        "resultsLimit": {
+            "title": "Maximum reels per profile",
+            "type": "integer",
+            "description": "Set how many reels should be scraped per profile. For example, if set to 5, the scraper will extract up to 5 reels from each profile. This setting is ignored when scraping direct reel URLs.",
+            "minimum": 1,
+            "default": 10,
+            "prefill": 10,
+            "editor": "number"
+        },
+        "onlyPostsNewerThan": {
+            "title": "Scrape reels newer than",
+            "type": "string",
+            "description": "Scrape reels from the provided date up to the present. Supported formats include YYYY-MM-DD, full ISO timestamps (e.g. 2025-09-23T10:02:01), or relative time such as 1 day, 2 weeks, or 3 months. All times are evaluated in UTC.",
+            "editor": "datepicker",
+            "dateType": "absoluteOrRelative",
+            "pattern": "^(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])(T[0-2]\\d:[0-5]\\d(:[0-5]\\d)?(\\.\\d+)?Z?)?$|^(\\d+)\\s*(minute|hour|day|week|month|year)s?$"
+        },
+        "skipPinnedPosts": {
+            "title": "Skip pinned reels",
+            "type": "boolean",
+            "description": "Enable this option if you want to exclude pinned reels from the overall results.",
+            "default": false,
+            "sectionCaption": "Options",
+            "sectionDescription": "Additional scraping options"
+        },
+        "includeSharesCount": {
+            "title": "Include shares count",
+            "type": "boolean",
+            "description": "Extract the number of shares for each reel.",
+            "default": false
+        },
+        "includeTranscript": {
+            "title": "Include transcript",
+            "type": "boolean",
+            "description": "Extract a text transcript of the reel audio for content analysis.",
+            "default": false
+        },
+        "includeDownloadedVideo": {
+            "title": "Include downloaded video",
+            "type": "boolean",
+            "description": "Download the reel video and store a local copy before Instagram links expire.",
+            "default": false
+        }
+    },
+    "required": ["username"]
+}

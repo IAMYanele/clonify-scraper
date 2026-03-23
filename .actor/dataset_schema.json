@@ -1,0 +1,68 @@
+{
+    "actorSpecification": 1,
+    "fields": {},
+    "views": {
+        "overview": {
+            "title": "Reels",
+            "transformation": {
+                "fields": [
+                    "url",
+                    "ownerUsername",
+                    "caption",
+                    "likesCount",
+                    "commentsCount",
+                    "sharesCount",
+                    "timestamp",
+                    "videoDuration",
+                    "hashtags",
+                    "transcript"
+                ]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "url": {
+                        "label": "Reel URL",
+                        "format": "link"
+                    },
+                    "ownerUsername": {
+                        "label": "Username",
+                        "format": "text"
+                    },
+                    "caption": {
+                        "label": "Caption",
+                        "format": "text"
+                    },
+                    "likesCount": {
+                        "label": "Likes",
+                        "format": "number"
+                    },
+                    "commentsCount": {
+                        "label": "Comments",
+                        "format": "number"
+                    },
+                    "sharesCount": {
+                        "label": "Shares",
+                        "format": "number"
+                    },
+                    "timestamp": {
+                        "label": "Date",
+                        "format": "date"
+                    },
+                    "videoDuration": {
+                        "label": "Duration (s)",
+                        "format": "number"
+                    },
+                    "hashtags": {
+                        "label": "Hashtags",
+                        "format": "array"
+                    },
+                    "transcript": {
+                        "label": "Transcript",
+                        "format": "text"
+                    }
+                }
+            }
+        }
+    }
+}
